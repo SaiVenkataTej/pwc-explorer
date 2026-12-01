@@ -1,0 +1,305 @@
+"""Tests for upstream API failure handling, retries, observability, metrics, and index optimization."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import time
+
+import httpx
+import pytest
+
+from backend import pwc_client
+from backend.db import get_conn
+from backend.observability import JsonLogFormatter
+
+
+class _FakeStreamResponse:
+    def __init__(self, status_code: int, body: bytes, headers: dict[str, str] | None = None):
+        self.status_code = status_code
+        self._body = body
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def aiter_bytes(self):
+        if self._body:
+            yield self._body
+
+
+class _SequenceClient:
+    """Fake async httpx client returning a predefined sequence of responses or exceptions."""
+
+    def __init__(self, outcomes: list):
+        self._outcomes = list(outcomes)
+        self.calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    def stream(self, _method: str, _url: str, params=None):
+        self.calls += 1
+        outcome = self._outcomes.pop(0) if self._outcomes else self._outcomes
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def test_task_papers_retries_transient_503_then_succeeds(client, monkeypatch):
+    monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    payload = json.dumps(
+        {
+            "results": [
+                {
+                    "id": "p1",
+                    "title": "Robust Speech Recognition",
+                    "abstract": "Abstract text.",
+                    "tldr": "Short summary.",
+                    "published": "2024-01-01",
+                    "citation_count": "not-a-number",
+                    "code_repository_count": None,
+                    "methods": [{"name": "Whisper"}],
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    fake = _SequenceClient(
+        [
+            _FakeStreamResponse(503, b"Service Unavailable"),
+            _FakeStreamResponse(200, payload),
+        ]
+    )
+    monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
+
+    resp = client.get("/api/tasks/12/papers")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert fake.calls == 2
+    assert data["cached"] is False
+    assert len(data["papers"]) == 1
+    assert data["papers"][0]["citation_count"] == 0
+    assert data["papers"][0]["methods"] == ["Whisper"]
+
+
+def test_task_papers_persistent_timeout_returns_504(client, monkeypatch):
+    monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    fake = _SequenceClient(
+        [
+            httpx.ReadTimeout("timed out"),
+            httpx.ReadTimeout("timed out"),
+            httpx.ReadTimeout("timed out"),
+        ]
+    )
+    monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
+
+    resp = client.get("/api/tasks/12/papers")
+    assert resp.status_code == 504
+    assert fake.calls == 3
+    assert "Timeout" in resp.json()["detail"]
+
+
+def test_task_papers_malformed_json_returns_502(client, monkeypatch):
+    monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    fake = _SequenceClient([_FakeStreamResponse(200, b"{not valid json")])
+    monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
+
+    resp = client.get("/api/tasks/12/papers")
+    assert resp.status_code == 502
+    assert "invalid JSON" in resp.json()["detail"]
+
+
+def test_task_papers_serves_stale_cache_when_upstream_down(client, monkeypatch):
+    monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    db_file = client.app.state.db_path
+    stale_ts = time.time() - 99999.0
+    stale_payload = json.dumps(
+        [
+            {
+                "id": "cached-1",
+                "title": "Cached Landmark Paper",
+                "abstract": "Saved earlier.",
+                "tldr": "",
+                "published": "2023-05-01",
+                "conference": "",
+                "authors": ["A. Researcher"],
+                "citation_count": 42,
+                "code_repository_count": 1,
+                "has_official_implementation": True,
+                "url_abs": "https://arxiv.org/abs/2305.00001",
+                "url_pdf": None,
+                "arxiv_id": "2305.00001",
+                "methods": ["Transformer"],
+                "repo_url": None,
+            }
+        ]
+    )
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO papers_cache (task_id, fetched_at, payload_json) VALUES (?, ?, ?);",
+            ("12", stale_ts, stale_payload),
+        )
+        conn.commit()
+
+    fake = _SequenceClient([httpx.ConnectError("offline")] * 3)
+    monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
+
+    resp = client.get("/api/tasks/12/papers")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["cached"] is True
+    assert body["papers"][0]["title"] == "Cached Landmark Paper"
+
+
+def test_sync_rejects_empty_tasks_and_preserves_existing_db(client, monkeypatch):
+    monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    fake = _SequenceClient(
+        [
+            _FakeStreamResponse(200, json.dumps({"results": [{"id": "1", "name": "Vision"}]}).encode()),
+            _FakeStreamResponse(200, json.dumps({"results": [], "next_page": None}).encode()),
+        ]
+    )
+    monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
+
+    resp = client.post(
+        "/api/sync",
+        headers={"X-Requested-With": "pwc-explorer", "Origin": "http://127.0.0.1:8000"},
+    )
+    assert resp.status_code == 502
+    assert "empty tasks" in resp.json()["detail"].lower()
+
+    # Existing snapshot must remain intact
+    overview = client.get("/api/overview").json()
+    assert overview["total_tasks"] == 310
+
+
+def test_sync_conflict_returns_409(client, monkeypatch):
+    async def fake_conflict():
+        raise pwc_client.SyncConflictError("A sync operation is already in progress.")
+
+    monkeypatch.setattr("backend.main.fetch_full_pwc_snapshot", fake_conflict)
+    resp = client.post(
+        "/api/sync",
+        headers={"X-Requested-With": "pwc-explorer", "Origin": "http://127.0.0.1:8000"},
+    )
+    assert resp.status_code == 409
+
+
+def test_observability_headers_metrics_and_structured_logs(client):
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(self.format(record))
+
+    pwc_logger = logging.getLogger("pwc_explorer")
+    handler = _ListHandler()
+    handler.setFormatter(JsonLogFormatter())
+    pwc_logger.addHandler(handler)
+    try:
+        r1 = client.get(
+            "/api/tasks",
+            params={"area": "Vision"},
+            headers={"X-Request-ID": "req-abc-123"},
+        )
+        assert r1.status_code == 200
+        assert r1.headers["x-request-id"] == "req-abc-123"
+        assert float(r1.headers["x-process-time-ms"]) >= 0.0
+        assert float(r1.headers["x-db-time-ms"]) >= 0.0
+        assert int(r1.headers["x-db-queries"]) >= 2
+
+        log_records = [json.loads(line) for line in captured]
+        req_logs = [entry for entry in log_records if entry.get("event") == "http_request"]
+        assert req_logs
+        assert req_logs[0]["request_id"] == "req-abc-123"
+        assert req_logs[0]["route"] == "/api/tasks"
+        assert req_logs[0]["status_code"] == 200
+        assert req_logs[0]["db_queries"] >= 2
+    finally:
+        pwc_logger.removeHandler(handler)
+
+    m_resp = client.get("/api/metrics")
+    assert m_resp.status_code == 200
+    m_data = m_resp.json()
+    assert m_data["sqlite_indexes"] >= 18
+    routes = {e["route"]: e for e in m_data["endpoints"]}
+    assert "GET /api/tasks" in routes
+    assert routes["GET /api/tasks"]["requests"] >= 1
+
+
+def test_unhandled_exception_returns_sanitized_500(client, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("sensitive internal stack details")
+
+    monkeypatch.setattr("backend.main.get_overview", boom)
+    safe_client = TestClient(client.app, raise_server_exceptions=False)
+    resp = safe_client.get("/api/overview")
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "Internal server error."}
+    assert "sensitive" not in resp.text
+
+
+def test_indexes_eliminate_scans_and_list_methods_sql_sorting(client):
+    # Verify common_only + sort_by='tasks_count' applies before LIMIT
+    resp = client.get(
+        "/api/methods",
+        params={"common_only": True, "sort_by": "tasks_count", "limit": 10},
+    )
+    assert resp.status_code == 200
+    items = resp.json()
+    assert len(items) == 10
+    assert all(m["is_common"] and m["tasks_count"] >= 2 for m in items)
+    counts = [m["tasks_count"] for m in items]
+    assert counts == sorted(counts, reverse=True)
+
+    # Verify EXPLAIN QUERY PLAN uses our new composite/reverse indexes
+    with get_conn(client.app.state.db_path) as conn:
+        plan_tasks = " | ".join(
+            r[3]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id, name FROM tasks WHERE area_name = ? ORDER BY paper_count DESC LIMIT 50;",
+                ("Vision",),
+            ).fetchall()
+        )
+        assert "idx_tasks_area_papers" in plan_tasks
+        assert "TEMP B-TREE" not in plan_tasks
+
+        plan_methods = " | ".join(
+            r[3]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT slug, name FROM methods WHERE area_name = ? ORDER BY paper_count DESC;",
+                ("Vision",),
+            ).fetchall()
+        )
+        assert "idx_methods_area_papers" in plan_methods
+        assert "SCAN methods" not in plan_methods
+
+        plan_mlinks = " | ".join(
+            r[3]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT source_slug FROM method_links WHERE target_slug = ?;",
+                ("adam",),
+            ).fetchall()
+        )
+        assert "idx_method_links_target" in plan_mlinks
+        assert "SCAN method_links" not in plan_mlinks
+
+        plan_tlinks = " | ".join(
+            r[3]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT source_task_id FROM task_links WHERE target_task_id = ?;",
+                ("12",),
+            ).fetchall()
+        )
+        assert "idx_task_links_target" in plan_tlinks
+        assert "SCAN task_links" not in plan_tlinks

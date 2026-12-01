@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@layer base {
+  :root {
+    --font-sans: "Inter Variable", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    --bg-base: #161618;
+    --bg-panel: #1e1e20;
+    --bg-card: #252528;
+    --bg-elevated: #2d2d31;
+    --bg-input: #18181a;
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text-primary: #dcddde;
+    --text-secondary: #a4a6ab;
+    --text-muted: #72747a;
+    --accent-primary: #8b7cf6;
+    --accent-secondary: #7aa2f7;
+    --accent-warm: #d9a05b;
+    --accent-rose: #e06c75;
+    --canvas-bg: #19191a;
+    --canvas-glow-1: transparent;
+    --canvas-glow-2: transparent;
+    --canvas-dot: transparent;
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.graph-grid-bg {
+  background-color: var(--canvas-bg);
+  background-image:
+    radial-gradient(circle at 30% 25%, var(--canvas-glow-1), transparent 55%),
+    radial-gradient(circle at 75% 75%, var(--canvas-glow-2), transparent 55%),
+    radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+.app-surface-panel {
+  background-color: var(--bg-panel);
+  border-color: var(--border-subtle);
+}
+
+.app-surface-card {
+  background-color: var(--bg-card);
+  border-color: var(--border-subtle);
+}
+
+.app-surface-elevated {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.app-surface-input {
+  background-color: var(--bg-input);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
