@@ -28,7 +28,7 @@ jobs:
         run: python -m py_compile backend/*.py scripts/build_seed_snapshot.py
 
       - name: Run API, failure, and security tests
-        run: pytest -v
+        run: python -m pytest -v
 
   frontend:
     name: Frontend (Lint, Unit Tests & Build)
