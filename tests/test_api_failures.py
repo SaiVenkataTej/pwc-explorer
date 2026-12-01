@@ -249,6 +249,92 @@ def test_unhandled_exception_returns_sanitized_500(client, monkeypatch):
     assert "sensitive" not in resp.text
 
 
+def test_cloud_deployment_host_and_origin_config(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.main import create_app
+    from backend.security import rate_limiter
+
+    rate_limiter.reset()
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "pwc-explorer.onrender.com")
+    monkeypatch.setenv("K_SERVICE", "pwc-explorer")
+    monkeypatch.setenv("PWC_TRUST_PROXY", "1")
+
+    async def fake_snapshot():
+        return (
+            [{"id": "1", "name": "Vision", "description": "Vision tasks"}],
+            [
+                {
+                    "id": "1",
+                    "name": "Image Classification",
+                    "slug": "image-classification",
+                    "area_id": "1",
+                    "parent_id": None,
+                    "level": 0,
+                    "paper_count": 3524,
+                    "benchmark_count": 12,
+                    "evaluation_count": 40,
+                    "keywords": "vision",
+                    "description": "Classify images.",
+                }
+            ],
+            [],
+        )
+
+    monkeypatch.setattr("backend.main.fetch_full_pwc_snapshot", fake_snapshot)
+    db_file = tmp_path / "cloud_test.db"
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+
+    app = create_app(db_path=db_file, dist_dir=dist_dir)
+    with TestClient(app) as tc:
+        ok_host = tc.get("/api/health", headers={"Host": "pwc-explorer.onrender.com"})
+        assert ok_host.status_code == 200
+
+        ok_cloudrun = tc.get("/api/health", headers={"Host": "pwc-explorer-abc.a.run.app"})
+        assert ok_cloudrun.status_code == 200
+
+        bad_host = tc.get("/api/health", headers={"Host": "evil.attacker.com"})
+        assert bad_host.status_code == 400
+
+        ok_sync = tc.post(
+            "/api/sync",
+            headers={
+                "Host": "pwc-explorer.onrender.com",
+                "Origin": "https://pwc-explorer.onrender.com",
+                "X-Requested-With": "pwc-explorer",
+                "X-Forwarded-For": "203.0.113.10, 10.0.0.1",
+            },
+        )
+        assert ok_sync.status_code == 200
+
+        bad_origin = tc.post(
+            "/api/sync",
+            headers={
+                "Host": "pwc-explorer.onrender.com",
+                "Origin": "https://evil.example",
+                "X-Requested-With": "pwc-explorer",
+            },
+        )
+        assert bad_origin.status_code == 403
+    rate_limiter.reset()
+
+
+def test_local_snapshot_auto_reseeds_on_seed_hash_change(client):
+    from backend.db import init_db_and_seed
+
+    db_file = client.app.state.db_path
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("UPDATE tasks SET name = 'Stale Name' WHERE id = '12';")
+        conn.execute("UPDATE sync_meta SET value = 'outdated-hash' WHERE key = 'seed_hash';")
+        conn.commit()
+
+    init_db_and_seed(db_file)
+
+    task_after = client.get("/api/tasks/12").json()
+    assert task_after["name"] == "Automatic Speech Recognition"
+
+
 def test_indexes_eliminate_scans_and_list_methods_sql_sorting(client):
     # Verify common_only + sort_by='tasks_count' applies before LIMIT
     resp = client.get(

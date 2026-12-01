@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -34,6 +35,43 @@ PAPERS_CACHE_TTL_SECONDS: int = 900
 
 TRUSTED_APP_HOSTS: list[str] = ["127.0.0.1", "localhost", "[::1]", "testserver"]
 LOCAL_ORIGINS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def get_trusted_hosts() -> list[str]:
+    """Return allowed Host headers, extending local defaults with configured cloud hostnames."""
+    hosts = list(TRUSTED_APP_HOSTS)
+
+    def _add(entry: str | None) -> None:
+        val = (entry or "").strip().lower()
+        if val and val not in hosts:
+            hosts.append(val)
+
+    for raw in os.environ.get("PWC_ALLOWED_HOSTS", "").split(","):
+        _add(raw)
+
+    _add(os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+    _add(os.environ.get("RAILWAY_PUBLIC_DOMAIN"))
+    _add(os.environ.get("SPACE_HOST"))
+
+    fly_app = (os.environ.get("FLY_APP_NAME") or "").strip().lower()
+    if fly_app:
+        _add(f"{fly_app}.fly.dev")
+
+    if os.environ.get("K_SERVICE"):
+        _add("*.run.app")
+        _add("*.a.run.app")
+
+    return hosts
+
+
+def is_trust_proxy_enabled() -> bool:
+    """Enable forwarded client IP extraction only behind known cloud proxies or explicit opt-in."""
+    if os.environ.get("PWC_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return any(
+        os.environ.get(var)
+        for var in ("RENDER", "K_SERVICE", "RAILWAY_ENVIRONMENT", "FLY_APP_NAME", "SPACE_HOST")
+    )
 
 
 def ensure_within_dir(target: Path, parent: Path) -> Path:

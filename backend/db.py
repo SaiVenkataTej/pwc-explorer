@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import sqlite3
@@ -486,6 +487,16 @@ def seed_from_local_snapshot(conn: sqlite3.Connection) -> None:
                     )
 
     with conn:
+        if task_rows:
+            conn.execute("DELETE FROM task_methods;")
+            conn.execute("DELETE FROM task_datasets;")
+            conn.execute("DELETE FROM task_cooccurs;")
+            conn.execute("DELETE FROM task_top_papers;")
+            conn.execute("DELETE FROM tasks;")
+        if method_rows:
+            conn.execute("DELETE FROM methods;")
+        if areas_seen:
+            conn.execute("DELETE FROM areas;")
         for area_name, area_id in areas_seen.items():
             conn.execute(
                 "INSERT OR REPLACE INTO areas (id, name, description) VALUES (?, ?, ?);",
@@ -551,14 +562,41 @@ def seed_from_local_snapshot(conn: sqlite3.Connection) -> None:
         )
 
 
+def _compute_seed_hash() -> str:
+    """Compute a deterministic digest of local seed files to detect git-pulled updates."""
+    h = hashlib.sha256()
+    for p in (SEED_TAXONOMY_CSV, SEED_METHODS_CSV, SEED_TASK_METHODS_JSON, SEED_TASK_DEEP_JSON):
+        if p.exists():
+            h.update(p.name.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def init_db_and_seed(db_path: Path = DB_PATH) -> None:
-    """Ensure SQLite schema exists, seed from local snapshot if empty, and refresh planner stats."""
+    """Ensure SQLite schema exists, seed/refresh from local snapshot when needed, and analyze."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    current_seed_hash = _compute_seed_hash()
     with get_conn(db_path) as conn:
         create_schema(conn)
         count = conn.execute("SELECT COUNT(*) FROM tasks;").fetchone()[0]
-        if count == 0:
+        meta = {
+            r["key"]: r["value"]
+            for r in conn.execute("SELECT key, value FROM sync_meta;").fetchall()
+        }
+        needs_reseed = (
+            count == 0
+            or (
+                meta.get("data_source") == "local_snapshot"
+                and meta.get("seed_hash") != current_seed_hash
+            )
+        )
+        if needs_reseed:
             seed_from_local_snapshot(conn)
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('seed_hash', ?);",
+                    (current_seed_hash,),
+                )
         conn.execute("ANALYZE;")
 
 

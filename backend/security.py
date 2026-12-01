@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from backend.config import LOCAL_ORIGINS, PWC_API_ORIGIN
+from backend.config import LOCAL_ORIGINS, PWC_API_ORIGIN, get_trusted_hosts
 
 _SAFE_REL_PATH_RE = re.compile(r"^/[a-zA-Z0-9_./-]{1,180}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -52,6 +52,20 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _host_matches_allowed(hostname: str) -> bool:
+    """Check whether an Origin/Referer hostname matches local or configured deployment hosts."""
+    if hostname in LOCAL_ORIGINS:
+        return True
+    for pattern in get_trusted_hosts():
+        if pattern.startswith("*."):
+            suffix = pattern[1:]  # ".example.com"
+            if hostname.endswith(suffix) and len(hostname) > len(suffix):
+                return True
+        elif hostname == pattern:
+            return True
+    return False
+
+
 def verify_csrf_request(request: Request) -> None:
     """Enforce custom anti-CSRF header and same-origin host checks on mutations."""
     requested_with = request.headers.get("x-requested-with", "")
@@ -67,7 +81,7 @@ def verify_csrf_request(request: Request) -> None:
             continue
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme not in {"http", "https"} or host not in LOCAL_ORIGINS:
+        if parsed.scheme not in {"http", "https"} or not _host_matches_allowed(host):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cross-origin mutation request rejected.",

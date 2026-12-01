@@ -20,8 +20,9 @@ from backend.config import (
     FRONTEND_DIST_DIR,
     SEARCH_MAX_LEN,
     SLUG_REGEX,
-    TRUSTED_APP_HOSTS,
     ensure_within_dir,
+    get_trusted_hosts,
+    is_trust_proxy_enabled,
 )
 from backend.db import get_conn, init_db_and_seed, upsert_live_snapshot
 from backend.graph_engine import (
@@ -71,6 +72,12 @@ _NODE_ID_REGEX = r"^(ROOT|AREA::[a-zA-Z0-9 &_-]{1,60}|TASK::[a-zA-Z0-9_-]{1,80}|
 
 
 def _client_ip(request: Request) -> str:
+    if is_trust_proxy_enabled():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            first_ip = forwarded.split(",")[0].strip()
+            if first_ip:
+                return first_ip
     return request.client.host if request.client and request.client.host else "local"
 
 
@@ -108,7 +115,7 @@ def create_app(db_path: Path | None = None, dist_dir: Path | None = None) -> Fas
     app.state.dist_dir = resolved_dist
 
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=TRUSTED_APP_HOSTS)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=get_trusted_hosts())
     app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(Exception)

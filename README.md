@@ -60,5 +60,18 @@ npm run build
 
 ## Refreshing Offline Seed Snapshot (Optional)
 ```powershell
-.\venv\Scripts\python.exe scripts\build_seed_snapshot.py
+.\venv\Scripts\python.exe scripts\build_seed_snapshot.py --refresh
 ```
+
+An automated GitHub Actions schedule ([`.github/workflows/daily-sync.yml`](.github/workflows/daily-sync.yml)) runs every morning at **8:00 AM IST** (`02:30 UTC`), pulls fresh tasks/methods/datasets from `paperswithcode.co`, validates all `pytest` tests, and commits changes to `data/seed/` so your deployed app auto-updates daily.
+
+## Docker & Cloud Deployment
+Build and run locally with Docker:
+```powershell
+docker build -t pwc-explorer .
+docker run -p 8000:8000 pwc-explorer
+```
+
+Supported deployment config:
+- **Render:** Connect the GitHub repo as a **Blueprint** (`render.yaml` included) or Docker Web Service.
+- **Google Cloud Run / Railway / Fly.io / Hugging Face Spaces:** Deploy directly from `Dockerfile`. Cloud hostnames are auto-allowed via platform env vars (`RENDER_EXTERNAL_HOSTNAME`, `K_SERVICE`, `RAILWAY_PUBLIC_DOMAIN`, `FLY_APP_NAME`, `SPACE_HOST`) or `PWC_ALLOWED_HOSTS`.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import re
@@ -225,6 +226,14 @@ def _fetch_task_bundle(task: dict, papers_per_task: int = 25) -> dict:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Build or refresh offline PWC seed snapshot.")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Re-fetch methods, datasets/SOTA, and papers for all tasks (not just missing ones).",
+    )
+    args = parser.parse_args()
+
     SEED_DIR.mkdir(parents=True, exist_ok=True)
     with httpx.Client(headers=HEADERS, timeout=20.0) as client:
         print("Fetching areas & tasks...")
@@ -234,28 +243,54 @@ def main() -> None:
         methods = fetch_methods(client, area_map)
         print(f"  -> {len(methods)} methods")
 
+    if not tasks or not methods:
+        raise RuntimeError("Aborting snapshot update: upstream returned empty tasks or methods.")
+
     deep_path = SEED_DIR / "pwc_task_deep_data.json"
-    deep_data: dict[str, dict] = json.loads(deep_path.read_text("utf-8")) if deep_path.exists() else {}
-    pending = [t for t in sorted(tasks, key=lambda r: -r["paper_count"]) if t["id"] not in deep_data]
+    existing_data: dict[str, dict] = json.loads(deep_path.read_text("utf-8")) if deep_path.exists() else {}
+    deep_data: dict[str, dict] = dict(existing_data)
+
+    sorted_tasks = sorted(tasks, key=lambda r: -r["paper_count"])
+    pending = sorted_tasks if args.refresh else [t for t in sorted_tasks if t["id"] not in deep_data]
 
     if pending:
-        print(f"Enriching {len(pending)} remaining tasks...")
+        mode_label = "Refreshing all" if args.refresh else "Enriching remaining"
+        print(f"{mode_label} {len(pending)} tasks...")
         lock = threading.Lock()
         done = 0
         with ThreadPoolExecutor(max_workers=5) as pool:
             futs = {pool.submit(_fetch_task_bundle, t): t["id"] for t in pending}
             for fut in as_completed(futs):
-                bundle = fut.result()
+                tid = futs[fut]
+                try:
+                    bundle = fut.result()
+                except Exception as exc:
+                    print(f"  Warning: failed to enrich task {tid}: {exc}")
+                    continue
                 with lock:
-                    deep_data[bundle["task_id"]] = bundle
+                    prev = existing_data.get(tid, {})
+                    # Keep prior enriched data if transient upstream error returned empty lists
+                    if not bundle["methods"] and prev.get("methods"):
+                        bundle["methods"] = prev["methods"]
+                    if not bundle["datasets"] and prev.get("datasets"):
+                        bundle["datasets"] = prev["datasets"]
+                    if not bundle["top_papers"] and prev.get("top_papers"):
+                        bundle["top_papers"] = prev["top_papers"]
+                    deep_data[tid] = bundle
                     done += 1
                     if done % 25 == 0 or done == len(pending):
-                        deep_path.write_text(json.dumps(deep_data, indent=2), encoding="utf-8")
+                        deep_path.write_text(
+                            json.dumps(deep_data, indent=2, sort_keys=True), encoding="utf-8"
+                        )
                         print(f"  -> {done}/{len(pending)} enriched")
 
-    deep_path.write_text(json.dumps(deep_data, indent=2), encoding="utf-8")
+    deep_path.write_text(json.dumps(deep_data, indent=2, sort_keys=True), encoding="utf-8")
     (SEED_DIR / "pwc_task_methods.json").write_text(
-        json.dumps({tid: b.get("methods", []) for tid, b in deep_data.items()}, indent=2),
+        json.dumps(
+            {tid: deep_data[tid].get("methods", []) for tid in sorted(deep_data)},
+            indent=2,
+            sort_keys=True,
+        ),
         encoding="utf-8",
     )
 
