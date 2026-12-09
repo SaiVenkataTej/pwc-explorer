@@ -57,6 +57,9 @@ def test_path_traversal_and_invalid_slugs_rejected(client):
 
 
 def test_sqli_payloads_do_not_break_queries_or_mutate_db(client):
+    before_tasks = client.get("/api/overview").json()["total_tasks"]
+    assert before_tasks > 0
+
     payload = "' OR 1=1; DROP TABLE tasks; --"
     resp = client.get("/api/search", params={"q": payload})
     assert resp.status_code == 200
@@ -65,7 +68,7 @@ def test_sqli_payloads_do_not_break_queries_or_mutate_db(client):
     # Verify tasks table remains intact
     overview = client.get("/api/overview")
     assert overview.status_code == 200
-    assert overview.json()["total_tasks"] == 310
+    assert overview.json()["total_tasks"] == before_tasks
 
 
 def test_trusted_host_header_enforcement(client):
@@ -97,11 +100,8 @@ def test_csv_formula_injection_neutralized(client, tmp_path: Path):
     db_file = client.app.state.db_path
     with sqlite3.connect(db_file) as conn:
         conn.execute(
-            "UPDATE tasks SET description = '=1+1' WHERE id = '22';"
-        )
-        conn.execute(
             "INSERT INTO tasks (id, slug, name, area_id, area_name, parent_id, parent_name, level, full_path, is_leaf, subdivisions_count, paper_count, benchmark_count, evaluation_count, keywords, description, image_credit, updated_at) "
-            "VALUES ('99999', 'formula-test', '=HYPERLINK(\"http://evil\")', '3', 'General', NULL, 'General', 1, 'General > evil', 1, 0, 1, 0, 0, '', '', '', '');"
+            "VALUES ('99999', 'formula-test', '=HYPERLINK(\"http://evil\")', '3', 'General', NULL, 'General', 1, 'General > evil', 1, 0, 1, 0, 0, '', '=1+1', '', '');"
         )
         conn.commit()
 

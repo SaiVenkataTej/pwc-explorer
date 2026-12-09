@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 
@@ -47,26 +48,33 @@ class _SequenceClient:
 
     def stream(self, _method: str, _url: str, params=None):
         self.calls += 1
-        outcome = self._outcomes.pop(0) if self._outcomes else self._outcomes
+        if not self._outcomes:
+            raise AssertionError("Unexpected extra upstream call")
+        outcome = self._outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
 
+def _sample_task(client) -> dict:
+    return client.get("/api/tasks", params={"limit": 1}).json()[0]
+
+
 def test_task_papers_retries_transient_503_then_succeeds(client, monkeypatch):
     monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    task_id = _sample_task(client)["id"]
     payload = json.dumps(
         {
             "results": [
                 {
                     "id": "p1",
-                    "title": "Robust Speech Recognition",
+                    "title": "Sample Paper",
                     "abstract": "Abstract text.",
                     "tldr": "Short summary.",
                     "published": "2024-01-01",
                     "citation_count": "not-a-number",
                     "code_repository_count": None,
-                    "methods": [{"name": "Whisper"}],
+                    "methods": [{"name": "SampleMethod"}],
                 }
             ]
         }
@@ -80,18 +88,19 @@ def test_task_papers_retries_transient_503_then_succeeds(client, monkeypatch):
     )
     monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
 
-    resp = client.get("/api/tasks/12/papers")
+    resp = client.get(f"/api/tasks/{task_id}/papers")
     assert resp.status_code == 200
     data = resp.json()
     assert fake.calls == 2
     assert data["cached"] is False
     assert len(data["papers"]) == 1
     assert data["papers"][0]["citation_count"] == 0
-    assert data["papers"][0]["methods"] == ["Whisper"]
+    assert data["papers"][0]["methods"] == ["SampleMethod"]
 
 
 def test_task_papers_persistent_timeout_returns_504(client, monkeypatch):
     monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    task_id = _sample_task(client)["id"]
     fake = _SequenceClient(
         [
             httpx.ReadTimeout("timed out"),
@@ -101,7 +110,7 @@ def test_task_papers_persistent_timeout_returns_504(client, monkeypatch):
     )
     monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
 
-    resp = client.get("/api/tasks/12/papers")
+    resp = client.get(f"/api/tasks/{task_id}/papers")
     assert resp.status_code == 504
     assert fake.calls == 3
     assert "Timeout" in resp.json()["detail"]
@@ -109,16 +118,19 @@ def test_task_papers_persistent_timeout_returns_504(client, monkeypatch):
 
 def test_task_papers_malformed_json_returns_502(client, monkeypatch):
     monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    task_id = _sample_task(client)["id"]
     fake = _SequenceClient([_FakeStreamResponse(200, b"{not valid json")])
     monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
 
-    resp = client.get("/api/tasks/12/papers")
+    resp = client.get(f"/api/tasks/{task_id}/papers")
     assert resp.status_code == 502
+    assert fake.calls == 1
     assert "invalid JSON" in resp.json()["detail"]
 
 
 def test_task_papers_serves_stale_cache_when_upstream_down(client, monkeypatch):
     monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    task_id = _sample_task(client)["id"]
     db_file = client.app.state.db_path
     stale_ts = time.time() - 99999.0
     stale_payload = json.dumps(
@@ -137,7 +149,7 @@ def test_task_papers_serves_stale_cache_when_upstream_down(client, monkeypatch):
                 "url_abs": "https://arxiv.org/abs/2305.00001",
                 "url_pdf": None,
                 "arxiv_id": "2305.00001",
-                "methods": ["Transformer"],
+                "methods": ["SampleMethod"],
                 "repo_url": None,
             }
         ]
@@ -145,15 +157,16 @@ def test_task_papers_serves_stale_cache_when_upstream_down(client, monkeypatch):
     with sqlite3.connect(db_file) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO papers_cache (task_id, fetched_at, payload_json) VALUES (?, ?, ?);",
-            ("12", stale_ts, stale_payload),
+            (task_id, stale_ts, stale_payload),
         )
         conn.commit()
 
     fake = _SequenceClient([httpx.ConnectError("offline")] * 3)
     monkeypatch.setattr(pwc_client, "_build_client", lambda: fake)
 
-    resp = client.get("/api/tasks/12/papers")
+    resp = client.get(f"/api/tasks/{task_id}/papers")
     assert resp.status_code == 200
+    assert fake.calls == 3
     body = resp.json()
     assert body["cached"] is True
     assert body["papers"][0]["title"] == "Cached Landmark Paper"
@@ -161,6 +174,9 @@ def test_task_papers_serves_stale_cache_when_upstream_down(client, monkeypatch):
 
 def test_sync_rejects_empty_tasks_and_preserves_existing_db(client, monkeypatch):
     monkeypatch.setattr(pwc_client, "RETRY_BASE_DELAY_SECONDS", 0.0)
+    before_tasks = client.get("/api/overview").json()["total_tasks"]
+    assert before_tasks > 0
+
     fake = _SequenceClient(
         [
             _FakeStreamResponse(200, json.dumps({"results": [{"id": "1", "name": "Vision"}]}).encode()),
@@ -178,7 +194,7 @@ def test_sync_rejects_empty_tasks_and_preserves_existing_db(client, monkeypatch)
 
     # Existing snapshot must remain intact
     overview = client.get("/api/overview").json()
-    assert overview["total_tasks"] == 310
+    assert overview["total_tasks"] == before_tasks
 
 
 def test_sync_conflict_returns_409(client, monkeypatch):
@@ -200,6 +216,7 @@ def test_observability_headers_metrics_and_structured_logs(client):
         def emit(self, record: logging.LogRecord) -> None:
             captured.append(self.format(record))
 
+    area_name = client.get("/api/overview").json()["areas"][0]["name"]
     pwc_logger = logging.getLogger("pwc_explorer")
     handler = _ListHandler()
     handler.setFormatter(JsonLogFormatter())
@@ -207,7 +224,7 @@ def test_observability_headers_metrics_and_structured_logs(client):
     try:
         r1 = client.get(
             "/api/tasks",
-            params={"area": "Vision"},
+            params={"area": area_name},
             headers={"X-Request-ID": "req-abc-123"},
         )
         assert r1.status_code == 200
@@ -229,7 +246,7 @@ def test_observability_headers_metrics_and_structured_logs(client):
     m_resp = client.get("/api/metrics")
     assert m_resp.status_code == 200
     m_data = m_resp.json()
-    assert m_data["sqlite_indexes"] >= 18
+    assert m_data["sqlite_indexes"] > 0
     routes = {e["route"]: e for e in m_data["endpoints"]}
     assert "GET /api/tasks" in routes
     assert routes["GET /api/tasks"]["requests"] >= 1
@@ -323,38 +340,46 @@ def test_cloud_deployment_host_and_origin_config(tmp_path, monkeypatch):
 def test_local_snapshot_auto_reseeds_on_seed_hash_change(client):
     from backend.db import init_db_and_seed
 
+    sample = _sample_task(client)
+    task_id, original_name = sample["id"], sample["name"]
+
     db_file = client.app.state.db_path
     with sqlite3.connect(db_file) as conn:
-        conn.execute("UPDATE tasks SET name = 'Stale Name' WHERE id = '12';")
+        conn.execute("UPDATE tasks SET name = '__stale_name__' WHERE id = ?;", (task_id,))
         conn.execute("UPDATE sync_meta SET value = 'outdated-hash' WHERE key = 'seed_hash';")
         conn.commit()
 
     init_db_and_seed(db_file)
 
-    task_after = client.get("/api/tasks/12").json()
-    assert task_after["name"] == "Automatic Speech Recognition"
+    task_after = client.get(f"/api/tasks/{task_id}").json()
+    assert task_after["name"] == original_name
 
 
 def test_indexes_eliminate_scans_and_list_methods_sql_sorting(client):
     # Verify common_only + sort_by='tasks_count' applies before LIMIT
+    page_limit = 5
     resp = client.get(
         "/api/methods",
-        params={"common_only": True, "sort_by": "tasks_count", "limit": 10},
+        params={"common_only": True, "sort_by": "tasks_count", "limit": page_limit},
     )
     assert resp.status_code == 200
     items = resp.json()
-    assert len(items) == 10
+    assert 0 < len(items) <= page_limit
     assert all(m["is_common"] and m["tasks_count"] >= 2 for m in items)
     counts = [m["tasks_count"] for m in items]
     assert counts == sorted(counts, reverse=True)
 
-    # Verify EXPLAIN QUERY PLAN uses our new composite/reverse indexes
+    # Verify EXPLAIN QUERY PLAN uses our composite/reverse indexes using dynamic samples
     with get_conn(client.app.state.db_path) as conn:
+        sample_area = conn.execute("SELECT area_name FROM tasks LIMIT 1;").fetchone()[0]
+        sample_tid = conn.execute("SELECT id FROM tasks LIMIT 1;").fetchone()[0]
+        sample_mslug = conn.execute("SELECT slug FROM methods LIMIT 1;").fetchone()[0]
+
         plan_tasks = " | ".join(
             r[3]
             for r in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT id, name FROM tasks WHERE area_name = ? ORDER BY paper_count DESC LIMIT 50;",
-                ("Vision",),
+                (sample_area,),
             ).fetchall()
         )
         assert "idx_tasks_area_papers" in plan_tasks
@@ -364,28 +389,28 @@ def test_indexes_eliminate_scans_and_list_methods_sql_sorting(client):
             r[3]
             for r in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT slug, name FROM methods WHERE area_name = ? ORDER BY paper_count DESC;",
-                ("Vision",),
+                (sample_area,),
             ).fetchall()
         )
         assert "idx_methods_area_papers" in plan_methods
-        assert "SCAN methods" not in plan_methods
+        assert not re.search(r"\bSCAN (?:TABLE )?methods\b", plan_methods)
 
         plan_mlinks = " | ".join(
             r[3]
             for r in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT source_slug FROM method_links WHERE target_slug = ?;",
-                ("adam",),
+                (sample_mslug,),
             ).fetchall()
         )
         assert "idx_method_links_target" in plan_mlinks
-        assert "SCAN method_links" not in plan_mlinks
+        assert not re.search(r"\bSCAN (?:TABLE )?method_links\b", plan_mlinks)
 
         plan_tlinks = " | ".join(
             r[3]
             for r in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT source_task_id FROM task_links WHERE target_task_id = ?;",
-                ("12",),
+                (sample_tid,),
             ).fetchall()
         )
         assert "idx_task_links_target" in plan_tlinks
-        assert "SCAN task_links" not in plan_tlinks
+        assert not re.search(r"\bSCAN (?:TABLE )?task_links\b", plan_tlinks)

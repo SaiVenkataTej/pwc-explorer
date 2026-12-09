@@ -6,8 +6,8 @@ Interactive AI research knowledge map, multi-level taxonomy browser, and methods
 
 ## Features
 
-- **Multi-Level Task Taxonomy (`310` tasks, `6` areas, `3` levels):** Progressive drill-down across `Vision`, `General`, `Audio`, `Language`, `Video`, and `Other` (`189` Level-1 → `116` Level-2 → `5` Level-3 deep subtasks).
-- **Methods & Cross-Task Hubs (`676` methods, `212` cross-task hubs):** Explore which methods solve each task, trace method-to-method lineage references, and inspect innovation timelines (`1952–2026`).
+- **Multi-Level Task Taxonomy (`300+` tasks, `6` areas, `3` levels):** Progressive drill-down across `Vision`, `General`, `Audio`, `Language`, `Video`, and `Other` (Level-1 top tasks → Level-2 subtasks → Level-3 deep subtasks).
+- **Methods & Cross-Task Hubs (`650+` methods, `200+` cross-task hubs):** Explore which methods solve each task, trace method-to-method lineage references, and inspect innovation timelines (`1952–2026`).
 - **Sister Tasks & Similarity Analytics:** Surfaces structural siblings (same parent task), co-occurring companion tasks from papers, and Jaccard task-similarity pairs in the Cross-Task Matrix (`MatrixView`), plus BFS shortest-path bridging across domains.
 - **Datasets, SOTA & Cached Papers:** Displays benchmark/dataset SOTA leaders, landmark papers, CSV exports, and SSRF-hardened live paper fetching (`15`-minute SQLite TTL cache) + live sync (`POST /api/sync`).
 - **Four Interactive UI Views & Themes:** **Knowledge Map** (`Cytoscape` + `fcose`), **Taxonomy** (Miller columns / tree / table), **Methods**, **Cross-Task Matrix**, Global Command Search (`Ctrl/Cmd + K` or `/`), and 4 themes (`Obsidian`, `Astral`, `Emerald`, `Paper`).
@@ -34,7 +34,7 @@ pwc-explorer/
 │   ├── schemas.py                 # Pydantic v2 request/response models
 │   └── security.py                # CSP headers, CSRF check, rate limiter, URL/CSV guards
 ├── data/
-│   ├── seed/                      # Offline CSV/JSON seed snapshot (310 tasks, 676 methods)
+│   ├── seed/                      # Offline CSV/JSON seed snapshot (300+ tasks, 650+ methods)
 │   └── pwc_explorer.db            # Local SQLite database (auto-created/seeded, git-ignored)
 ├── frontend/
 │   ├── src/components/            # KnowledgeGraphView, TaxonomyView, MethodsView, MatrixView, InspectorDrawer, etc.

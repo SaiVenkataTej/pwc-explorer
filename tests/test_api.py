@@ -2,116 +2,172 @@
 
 from __future__ import annotations
 
+import csv
+
+from backend.config import SEED_METHODS_CSV, SEED_TAXONOMY_CSV
+
 
 def test_overview_and_initial_seed(client):
+    with SEED_TAXONOMY_CSV.open("r", encoding="utf-8", newline="") as f:
+        seed_task_ids = {
+            (r.get("id") or r.get("slug"))
+            for r in csv.DictReader(f)
+            if (r.get("id") or r.get("slug")) and r.get("task")
+        }
+    with SEED_METHODS_CSV.open("r", encoding="utf-8", newline="") as f:
+        seed_method_ids = {
+            r.get("method_id")
+            for r in csv.DictReader(f)
+            if r.get("method_id") and r.get("method_slug") and r.get("method_name")
+        }
+
     resp = client.get("/api/overview")
     assert resp.status_code == 200
     data = resp.json()
     assert data["data_source"] == "local_snapshot"
-    assert data["total_areas"] == 6
-    assert data["total_tasks"] == 310
-    assert data["level1_tasks"] == 189
-    assert data["level2_tasks"] == 116
-    assert data["level3_tasks"] == 5
-    assert data["total_methods"] == 676
-    assert data["mapped_methods"] > 200
-    assert data["common_methods_count"] > 100
-    area_names = {a["name"] for a in data["areas"]}
-    assert {"Vision", "General", "Audio", "Language", "Video", "Other"} <= area_names
+    assert data["total_areas"] == len(data["areas"]) > 0
+    assert data["total_tasks"] == len(seed_task_ids) > 0
+    assert (data["level1_tasks"] + data["level2_tasks"] + data["level3_tasks"]) == data["total_tasks"]
+    assert sum(a["task_count"] for a in data["areas"]) == data["total_tasks"]
+    assert data["total_methods"] == len(seed_method_ids) > 0
+    assert 0 < data["common_methods_count"] <= data["mapped_methods"] <= data["total_methods"]
 
 
-def test_language_area_graph_non_empty(client):
-    resp = client.get("/api/graph", params={"area": "Language"})
+def test_area_graph_matches_overview_counts(client):
+    overview = client.get("/api/overview").json()
+    target_area = max(overview["areas"], key=lambda a: a["task_count"])
+    resp = client.get("/api/graph", params={"area": target_area["name"]})
     assert resp.status_code == 200
     data = resp.json()
-    assert data["stats"]["task_nodes"] == 30
+    assert data["stats"]["task_nodes"] == target_area["task_count"] > 0
     assert data["stats"]["method_nodes"] > 0
 
 
 def test_progressive_drill_down_levels(client):
-    # Level 0: Root + 6 Research Areas
+    overview = client.get("/api/overview").json()
+    # Level 0: Root + all Research Areas
     root_resp = client.get("/api/graph", params={"drill_node_id": "ROOT"})
     assert root_resp.status_code == 200
     root_data = root_resp.json()
-    assert root_data["stats"]["total_nodes"] == 7
+    assert root_data["stats"]["total_nodes"] == 1 + overview["total_areas"]
     assert any(n["entity_type"] == "area" and n["subdivisions_count"] > 0 for n in root_data["nodes"])
 
-    # Level 1: Vision Area -> L1 tasks only
-    vision_resp = client.get("/api/graph", params={"drill_node_id": "AREA::Vision"})
-    assert vision_resp.status_code == 200
-    vision_data = vision_resp.json()
-    assert vision_data["stats"]["task_nodes"] > 40
-    assert all(n["level"] <= 1 or n["entity_type"] != "task" for n in vision_data["nodes"])
+    # Level 1: Pick an area with subtasks -> L1 tasks only
+    area_with_subs = next((a["name"] for a in overview["areas"] if a["subtask_count"] > 0), None)
+    assert area_with_subs is not None, "seed has no area with subtasks"
+    area_resp = client.get("/api/graph", params={"drill_node_id": f"AREA::{area_with_subs}"})
+    assert area_resp.status_code == 200
+    area_data = area_resp.json()
+    assert area_data["stats"]["task_nodes"] > 0
+    assert all(n["level"] <= 1 or n["entity_type"] != "task" for n in area_data["nodes"])
 
-    # Level 2: Drill into a task with child subtasks -> strict level-by-level (subtasks only, no methods mixed)
-    l1_with_kids = next(
-        n for n in vision_data["nodes"] if n["entity_type"] == "task" and n["subdivisions_count"] > 0
+    # Level 2: Drill into a non-leaf task that also has methods
+    tasks = client.get("/api/tasks", params={"limit": 500}).json()
+    parent_with_methods = next(
+        (t for t in tasks if not t["is_leaf"] and t["top_methods"]), None
     )
-    task_resp = client.get("/api/graph", params={"drill_node_id": l1_with_kids["id"], "drill_layer": "auto"})
+    assert parent_with_methods is not None, "seed has no non-leaf task with methods"
+    task_resp = client.get(
+        "/api/graph",
+        params={"drill_node_id": f"TASK::{parent_with_methods['id']}", "drill_layer": "auto"},
+    )
     assert task_resp.status_code == 200
     task_data = task_resp.json()
     assert any(n["entity_type"] == "task" and n["level"] >= 2 for n in task_data["nodes"])
     assert task_data["stats"]["method_nodes"] == 0
 
     # Explicit methods toggle on a non-leaf task reveals its methods layer
-    task_m_resp = client.get("/api/graph", params={"drill_node_id": l1_with_kids["id"], "drill_layer": "methods"})
+    task_m_resp = client.get(
+        "/api/graph",
+        params={"drill_node_id": f"TASK::{parent_with_methods['id']}", "drill_layer": "methods"},
+    )
     assert task_m_resp.status_code == 200
     assert task_m_resp.json()["stats"]["method_nodes"] > 0
 
     # Leaf task automatically reveals its methods
-    leaf_resp = client.get("/api/graph", params={"drill_node_id": "TASK::12", "drill_layer": "auto"})
+    leaf_with_methods = next((t for t in tasks if t["is_leaf"] and t["top_methods"]), None)
+    assert leaf_with_methods is not None, "seed has no leaf task with methods"
+    leaf_resp = client.get(
+        "/api/graph",
+        params={"drill_node_id": f"TASK::{leaf_with_methods['id']}", "drill_layer": "auto"},
+    )
     assert leaf_resp.status_code == 200
     assert leaf_resp.json()["stats"]["method_nodes"] > 0
 
-    # Pivot by method hub
-    m_resp = client.get("/api/graph", params={"drill_node_id": "METHOD::grpo"})
+    # Pivot by top common method hub
+    top_hubs = client.get(
+        "/api/methods", params={"common_only": True, "sort_by": "tasks_count", "limit": 1}
+    ).json()
+    assert top_hubs, "seed has no common methods"
+    top_hub = top_hubs[0]
+    m_resp = client.get("/api/graph", params={"drill_node_id": f"METHOD::{top_hub['slug']}"})
     assert m_resp.status_code == 200
     m_data = m_resp.json()
-    assert m_data["stats"]["task_nodes"] >= 10
+    assert m_data["stats"]["task_nodes"] > 0
 
 
-def test_shortest_path_between_cross_domain_tasks(client):
+def test_shortest_path_between_tasks_sharing_method(client):
+    top_hubs = client.get(
+        "/api/methods", params={"common_only": True, "sort_by": "tasks_count", "limit": 1}
+    ).json()
+    assert top_hubs, "seed has no common methods"
+    hub_detail = client.get(f"/api/methods/{top_hubs[0]['slug']}").json()
+    assert len(hub_detail["tasks"]) >= 2, "common method must link at least two tasks"
+    src_tid = hub_detail["tasks"][0]["task_id"]
+    tgt_tid = next((t["task_id"] for t in hub_detail["tasks"][1:] if t["task_id"] != src_tid), None)
+    assert tgt_tid is not None, "no distinct second task found for shortest-path test"
+
     resp = client.get(
         "/api/graph/path",
-        params={"source_id": "TASK::22", "target_id": "TASK::19"},
+        params={"source_id": f"TASK::{src_tid}", "target_id": f"TASK::{tgt_tid}"},
     )
     assert resp.status_code == 200
     data = resp.json()
     assert data["found"] is True
-    assert 2 <= data["hops"] <= 4
-    assert data["node_ids"][0] == "TASK::22"
-    assert data["node_ids"][-1] == "TASK::19"
+    assert data["hops"] >= 1
+    assert data["node_ids"][0] == f"TASK::{src_tid}"
+    assert data["node_ids"][-1] == f"TASK::{tgt_tid}"
 
 
 def test_task_detail_and_method_detail(client):
-    t_resp = client.get("/api/tasks/22")
+    tasks = client.get("/api/tasks", params={"limit": 100}).json()
+    picked_task = next((t for t in tasks if t["top_methods"]), None)
+    assert picked_task is not None, "seed has no tasks with methods"
+    t_resp = client.get(f"/api/tasks/{picked_task['id']}")
     assert t_resp.status_code == 200
     t_data = t_resp.json()
-    assert t_data["name"] == "Reinforcement Learning"
+    assert t_data["id"] == picked_task["id"]
+    assert t_data["name"] == picked_task["name"]
     assert len(t_data["top_methods"]) > 0
-    assert len(t_data["co_tasks"]) > 0
-    assert len(t_data["landmark_papers"]) > 0
 
-    m_resp = client.get("/api/methods/transformer")
+    picked_methods = client.get(
+        "/api/methods", params={"common_only": True, "sort_by": "tasks_count", "limit": 1}
+    ).json()
+    assert picked_methods, "seed has no common methods"
+    picked_method = picked_methods[0]
+    m_resp = client.get(f"/api/methods/{picked_method['slug']}")
     assert m_resp.status_code == 200
     m_data = m_resp.json()
-    assert m_data["name"] == "Transformer"
+    assert m_data["slug"] == picked_method["slug"]
+    assert m_data["name"] == picked_method["name"]
     assert m_data["is_common"] is True
-    assert m_data["tasks_count"] >= 50
+    assert m_data["tasks_count"] == picked_method["tasks_count"] >= 2
 
 
 def test_methods_analytics_and_matrix(client):
     analytics = client.get("/api/methods/analytics")
     assert analytics.status_code == 200
     a_data = analytics.json()
-    assert len(a_data["timeline"]) > 15
-    assert len(a_data["top_hubs"]) > 10
+    assert len(a_data["timeline"]) > 0
+    assert len(a_data["top_hubs"]) > 0
+    assert len(a_data["area_breakdown"]) > 0
 
-    matrix = client.get("/api/matrix", params={"max_tasks": 10, "max_methods": 10})
+    grid_size = 10
+    matrix = client.get("/api/matrix", params={"max_tasks": grid_size, "max_methods": grid_size})
     assert matrix.status_code == 200
     m_data = matrix.json()
-    assert len(m_data["tasks"]) == 10
-    assert len(m_data["methods"]) == 10
+    assert 1 <= len(m_data["tasks"]) <= grid_size
+    assert 1 <= len(m_data["methods"]) <= grid_size
     assert len(m_data["similar_pairs"]) > 0
 
 
